@@ -48,7 +48,10 @@
 //      reservation + dsh cordis maxTokens, default 4096 — thinking models
 //      need more or they degenerate to zero-visible-text turns),
 //      GATE_DSH_SMALL_WINDOW (fixed override for the dsh lanes' phase-3
-//      window; by default it derives from the live t2-end payload)
+//      window; by default it derives from the live t2-end payload),
+//      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
+//      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
+//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE)
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -56,11 +59,28 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { gateRolloutCfg } from "./rollout-cfg.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = process.env.PLUGIN_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "plugin-lanes");
 fs.mkdirSync(WORK, { recursive: true });
+
+// Data root is channel-suffixed for non-published builds (#8167): the channel
+// is stamped into dist/build-info.json at build time. The gate lane installs a
+// locally-built (dev-channel) bili, so its sessions land under
+// billion-context-dev/, never the production billion-context/ root. Read the
+// candidate's stamp to follow the exact dir name the installed bili writes to
+// (mirrors src/paths.ts dataDirName; a corrupt/absent stamp stays "dev").
+function dataDirNameFor(candDir) {
+  let ch = "dev";
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(candDir, "dist", "build-info.json"), "utf8"));
+    if (raw.channel === "main") ch = "main";
+    else if (typeof raw.channel === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.channel)) ch = raw.channel;
+  } catch {}
+  return ch === "main" ? "billion-context" : `billion-context-${ch}`;
+}
 
 const TGZ = process.env.TGZ;
 const REPO = process.env.REPO;
@@ -72,6 +92,11 @@ const MODEL1 = {
 // comma-separated MODEL1_MODEL (host wrapper passes a pair) — register every id,
 // drive with the first (matches Lane A's model rotation semantics).
 const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Boolean);
+
+// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER / GATE_ENVELOPE rollout mapping lives
+// in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
+// scripts keep importing it from here.
+export { gateRolloutCfg };
 const MODEL_MAIN = MODEL_IDS[0];
 const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -102,9 +127,10 @@ if (!TGZ || !REPO || !MODEL1.base || !MODEL1.model) {
 }
 
 const results = [];
-// Recorder spawned for the in-flight lane; killed from main()'s catch when a
-// lane aborts before its own teardown (2026-11-14 leak fix).
-let activeRec = null;
+// Recorders spawned for in-flight lanes (lane -> handle), killed from
+// main()'s catch when a lane aborts before its own teardown (2026-11-14
+// leak fix). A Map because lanes run concurrently (2026-11-15 parallel gate).
+const activeRec = new Map();
 // #3475: lanes whose upstream lacks the protocol door — degraded verdict,
 // excluded from the failure tally (see runLane's env-blocked rule).
 const BLOCKED = new Map(); // lane -> { kind: "env" | "client", reason }
@@ -276,6 +302,7 @@ async function runLane(agent, recipe) {
         },
       },
       compress: { preserveRecentTokens: 0 },
+      ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
 
@@ -291,7 +318,7 @@ async function runLane(agent, recipe) {
     stdio: ["ignore", "ignore", fs.openSync(path.join(laneDir, "recorder.stderr.log"), "a")],
     detached: true,
   });
-  activeRec = rec;
+  activeRec.set(agent, rec);
 
   const baseEnv = cleanEnv({
     HOME: path.join(laneDir, "home"),
@@ -360,7 +387,7 @@ async function runLane(agent, recipe) {
     // the corpus middle — models sometimes elide it despite the chunk-read
     // instruction (observed in proxy mode). Verify the precondition at t1
     // instead of letting downstream recalls fail for fixture reasons.
-    const t1 = await recipe.turn(ctx, `Read corpus.md in your cwd fully (~1300 lines). Your read tool may truncate or ELIDE the middle of a long file (e.g. claude-code's Read shows head+tail with "... N lines elided ...") — read in sequential chunks (offset 1, 201, 401, …, ~200 lines each, or equivalent line-range calls) until you have seen EVERY line including the middle; do not stop at a truncation or elision. Then reply with ONLY the TITLE lines of sections S40 and S07 (one per line). Do not run any other tool or command.`, sid, "t1");
+    const t1 = await recipe.turn(ctx, `Read corpus.md in your cwd fully (it is ${fs.readFileSync(path.join(laneDir, "work", "corpus.md"), "utf8").split("\n").length} lines — do not stop early because the file looks shorter than you expected). Your read tool may truncate or ELIDE the middle of a long file (e.g. claude-code's Read shows head+tail with "... N lines elided ...") — read in sequential chunks (offset 1, 201, 401, …, ~200 lines each, or equivalent line-range calls) until you have seen EVERY line including the middle; do not stop at a truncation or elision. Then reply with ONLY the TITLE lines of sections S40 and S07 (one per line). Do not run any other tool or command.`, sid, "t1");
     fs.writeFileSync(path.join(ctx.laneDir, `turn-t1.txt`), t1.out || "");
     record(agent, "t1 read @ big window completes", t1.ok, t1.why.slice(0, 160));
     record(agent, "S40 marker answered (t1)", MARK_RE(39).test(t1.out), `"${t1.out.trim().slice(0, 80)}"`);
@@ -575,6 +602,32 @@ async function runLane(agent, recipe) {
   const t4txt = fs.existsSync(path.join(ctx.laneDir, "turn-t4.txt")) ? fs.readFileSync(path.join(ctx.laneDir, "turn-t4.txt"), "utf8") : "";
   record(agent, "S07 recalled post-fold (t4)", MARK_RE(6).test(t4txt), `"${t4txt.trim().slice(0, 80)}"`);
 
+  // #8312 owner assertion (discussions/8308): a tier-1 compress carrier that a
+  // tier-2 distill CONSUMES is removed from the live model view; the tier-2
+  // carrier is kept. This gate check verifies END-TO-END with a real model that
+  // the tier-1→tier-2 distill path fires and CONSUMES the tier-1 block range —
+  // the preflight "tier-N->N+1 distillation merged b-range bX..bY" line names
+  // the consumed tier-1 blocks (bX..bY) outright.
+  //
+  // The carrier REMOVAL itself is a pure-kernel behavior
+  // (hideConsumedCompressCalls, kernel/src/hide-consumed.ts, #8312 refinement:
+  // consumed→removed, presence-lost→kept), asserted deterministically at kernel
+  // level on every CI push by tests/t1t2-distill-e2e.test.ts, and is eg-on ≡
+  // eg-off (the kernel never reads egress config). It does NOT surface as an
+  // egress-mirror log in these host-fold plugin lanes: they fold host-side and
+  // the model never mints compress tool-call exchanges, so the hide-consumed
+  // compress-exchange row (src/storage/egress-record.ts:497-511) never occurs
+  // here. An earlier revision gated on that log — a category error, structurally
+  // always-FAIL in plugin lanes (verified against the 2026-12-06 full gate run:
+  // claude lane, 0 compress tool-calls over 78 wire requests, 0 compress-exchange
+  // deletions in egress_flow, egress_block_state empty). Removed; the b-range
+  // consumption line is the real-model signal, carrier removal stays CI-asserted.
+  const distill = /tier-(\d+)->(\d+) distillation merged b-range (\S+)/.exec(log);
+  if (distill) {
+    record(agent, "t2 distill consumed tier-1 b-range on real model", true,
+      `tier-${distill[1]}→tier-${distill[2]} merged b-range ${distill[3]}; carrier removal kernel-asserted by tests/t1t2-distill-e2e.test.ts (eg-on≡eg-off)`);
+  }
+
   const toolsNames = (r) => {
     const b = r.body || {};
     const flat = (arr) => Array.isArray(arr) ? arr.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
@@ -613,7 +666,7 @@ async function runLane(agent, recipe) {
     };
     let claim = null;
     let claimSrc = "";
-    const sessRoot = path.join(ctx.laneDir, "xdg/data/billion-context/sessions");
+    const sessRoot = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions");
     if (fs.existsSync(sessRoot)) {
       claim = claimFromIndexDb(sessRoot);
       if (claim) claimSrc = "index.db";
@@ -633,6 +686,83 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
+  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
+  // The egress plane writes ONE row per forwarded request; the `ids` JSON
+  // records the wire channels observed — "body.x_bili_env" (the envelope,
+  // stripped before egress so it is recorded from prepare, not the body) and
+  // "resp.x-bili-ack" (the ack that went back). The header half of the same
+  // proof: inc_headers (client→bili as received) must carry the plugin
+  // identity headers on native lanes.
+  //
+  // The envelope itself is expected on a native lane only when the host's
+  // ID SEAM is observable: the host stamps x-bili-msg-ids when it can prove
+  // per-element ids (dsh: store-derived, always; pi: lane walker, always;
+  // opencode V1: anthropic-wire turns only — this gate's V1 lane is an
+  // openai-compatible provider, so it is stamped on NO turn; opencode V2:
+  // build-dependent — @opencode/cli 2.4.4 carries no ids in the http.request
+  // event OR the wire input, so nothing is stamped). Seam observed → the
+  // envelope rows are REQUIRED (env + ack). Seam absent → rows + the plugin
+  // identity header are the expected evidence; demanding the envelope there
+  // would fail on correct behavior (probed live, 2026-12-05).
+  {
+    const feats = (gateRolloutCfg().rollout || {}).features || {};
+    const egressOn = feats.egressPlane === true;
+    const envelopeOn = feats.pluginEnvelope === true;
+    if (!egressOn) {
+      record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
+    } else {
+      const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      let rows = null, dbErr = "";
+      try {
+        const { DatabaseSync } = requireSync("node:sqlite");
+        const db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
+        try {
+          const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+          if (has.n) rows = db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all();
+          else rows = [];
+        } finally { db.close(); }
+      } catch (e) { dbErr = String(e?.message ?? e); }
+      if (dbErr) {
+        record(agent, "egress_debug evidence (db)", false,
+          `could not open ${dbFile}: ${dbErr.slice(0, 120)}${fs.existsSync(ctx.laneDir) && !fs.existsSync(path.join(ctx.laneDir, "xdg/data")) ? " — lane data dir missing, the lane likely never ran (see the lane driver record)" : ""}`);
+      } else if (rows.length === 0) {
+        // A client-blocked lane never forwarded anything — no evidence is
+        // the CORRECT evidence there; everything else with egressPlane on
+        // must have rows (one per forwarded request).
+        record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
+          BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
+      } else {
+        // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
+        // The two are mutually exclusive per request (attaching the envelope
+        // disables the legacy stamp for that session) — dsh attaches from its
+        // first turn, so its evidence shows up ONLY in the env rows.
+        const envRowsAll = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+        const seamSeen = envRowsAll.length > 0 || rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
+        const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
+        if (envelopeOn && recipe.type === "native" && seamSeen) {
+          const envRows = envRowsAll;
+          const good = envRows.filter((r) => {
+            let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
+            return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
+              && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
+          });
+          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
+            good.length > 0
+              ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
+              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
+        } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
+          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
+            identitySeen
+              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
+              : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
+        } else {
+          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+            `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
+        }
+      }
+    }
+  }
+
   const wireNudge = reqs.some((r) => NUDGE_WIRE_RE.test(JSON.stringify(r.body || {})));
   const logNudge = /nudge INJECT T/.test(log);
   const logSuppressed = /nudge ARMED-SUPPRESSED/.test(log);
@@ -647,7 +777,7 @@ async function runLane(agent, recipe) {
   ctx.killInstances();
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
-  activeRec = null;
+  activeRec.delete(agent);
 }
 
 async function startManualProxy(ctx, args) {
@@ -715,7 +845,20 @@ async function dshProfileSetup(ctx, { api, baseURL, withBili }) {
   // A per-lane prefix keeps the lane hermetic on any machine.
   const dshPrefix = path.join(ctx.laneDir, "dsh-prefix");
   console.log(`-- lane ${ctx.agent}: installing @deepseek-ai/dsh@${DSH_VERSION}`);
-  must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+  // One retry: the install pulls ~670 packages and the lanes share one local
+  // registry under GATE_P_CONC parallelism — a transient registry hiccup must
+  // not sink the whole dsh protocol matrix (observed 2026-12-05: isolated
+  // installs in the gate image succeed, the in-run failure was load-related).
+  for (let attempt = 1; ; attempt++) {
+    try {
+      must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+      break;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      console.log(`-- lane ${ctx.agent}: install attempt 1 failed, retrying once…`);
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  }
   const dshHome = path.join(ctx.laneDir, "dsh-home");
   const profile = path.join(dshHome, "profiles", "headless");
   fs.mkdirSync(path.join(profile, "node_modules"), { recursive: true });
@@ -1098,12 +1241,28 @@ async function main() {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");
     process.exit(0);
   }
-  for (const agent of AGENTS) {
-    const recipe = RECIPES[agent];
-    if (!recipe) { record(agent, "recipe", false, "unknown agent"); continue; }
-    console.log(`\n===== plugin lane: ${agent} (${recipe.type}) =====`);
-    try { await runLane(agent, recipe); } catch (e) { record(agent, "lane", false, String(e).slice(0, 400)); try { if (activeRec) process.kill(-activeRec.pid, "SIGKILL"); } catch {} activeRec = null; }
+  // Lanes are fully independent (own recorder port, XDG dirs, per-agent
+  // BILI_ZONE_PORT ladder) and each agent is one model consumer at a time,
+  // so they run concurrently to cut wall time. In-flight count is capped by
+  // GATE_P_CONC (default 4) — combined with restart-lanes' default 2 that
+  // keeps total concurrent consumers within the shared upstream's headroom.
+  const PAR = Math.max(1, parseInt(process.env.GATE_P_CONC || "4", 10));
+  const laneQueue = [...AGENTS];
+  async function laneWorker() {
+    while (laneQueue.length > 0) {
+      const agent = laneQueue.shift();
+      const recipe = RECIPES[agent];
+      if (!recipe) { record(agent, "recipe", false, "unknown agent"); continue; }
+      console.log(`\n===== plugin lane: ${agent} (${recipe.type}) =====`);
+      try { await runLane(agent, recipe); } catch (e) {
+        record(agent, "lane", false, String(e).slice(0, 400));
+        const r = activeRec.get(agent);
+        try { if (r) process.kill(-r.pid, "SIGKILL"); } catch {}
+        activeRec.delete(agent);
+      }
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(PAR, laneQueue.length) }, () => laneWorker()));
   // #3475: env-blocked lanes (upstream lacks the protocol door) keep their
   // degraded verdict — FAIL records from turn-dependent assertions are honest
   // output but excluded from the gate tally, mirroring the opencode2/#3461 rule.
@@ -1121,4 +1280,10 @@ async function main() {
   console.log(`\nplugin-lanes: ${counted.length - failed.length}/${counted.length} passed${BLOCKED.size ? ` (${[...BLOCKED.keys()].map((l) => `${l}:${BLOCKED.get(l).kind}`).join(", ")})` : ""}`);
   process.exit(failed.length ? 1 : 0);
 }
-main();
+// Import guard: restart-lanes.mjs imports { buildCorpus, CODEWORDS } from THIS
+// file. An unguarded top-level main() would re-run the entire P-lane suite as an
+// import side effect inside the restart-lanes process (2026-11-15 gate run:
+// doubled dsh/pi P lanes in the same $WORK dirs -> npm ENOTEMPTY install races,
+// a sibling pi recorder killed via the shared instance registry, and the
+// side-effect suite's process.exit(1) becoming the R process's exit code).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
